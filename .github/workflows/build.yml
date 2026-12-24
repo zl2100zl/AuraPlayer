@@ -1,0 +1,68 @@
+name: Build AuraPlayer APK
+
+# 触发方式：手动在 Actions 页面点击 Run workflow，或 push 到 main
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: gradle
+
+      - name: Set up Android SDK 37.2
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '16111833'
+          packages: 'platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;3.22.1 ndk;27.3.13750724'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      # 生成一个临时调试密钥，给 release 构建签名用（不依赖任何 secret）
+      - name: Generate temp keystore
+        run: |
+          keytool -genkeypair -v -keystore "$RUNNER_TEMP/build.jks" \
+            -alias buildkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass buildpass123 -keypass buildpass123 \
+            -dname "CN=AuraPlayer Build, OU=CI, O=Build, L=CI, S=CI, C=CN"
+
+      - name: Build Release APK
+        env:
+          KEYSTORE_FILE: ${{ runner.temp }}/build.jks
+          KEYSTORE_PASSWORD: buildpass123
+          KEY_ALIAS: buildkey
+          KEY_PASSWORD: buildpass123
+        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
+
+      - name: Build Debug APK
+        run: ./gradlew --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Collect APKs
+        run: |
+          mkdir -p out
+          find app/build/outputs/apk -name "*.apk" -exec cp {} out/ \;
+          ls -lh out/
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: AuraPlayer-apk
+          path: out/*.apk
+          if-no-files-found: error
+          retention-days: 30
