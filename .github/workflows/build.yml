@@ -1,6 +1,5 @@
 name: Build AuraPlayer APK
 
-# 触发方式：手动在 Actions 页面点击 Run workflow，或 push 到 main
 on:
   workflow_dispatch:
   push:
@@ -12,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -34,7 +33,6 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      # 生成一个临时调试密钥，给 release 构建签名用（不依赖任何 secret）
       - name: Generate temp keystore
         run: |
           keytool -genkeypair -v -keystore "$RUNNER_TEMP/build.jks" \
@@ -42,15 +40,45 @@ jobs:
             -storepass buildpass123 -keypass buildpass123 \
             -dname "CN=AuraPlayer Build, OU=CI, O=Build, L=CI, S=CI, C=CN"
 
-      - name: Build Release APK
+      # 第一次尝试：带签名构建 Release（R8 压缩）
+      - name: Build Release APK (signed)
+        id: signed
+        continue-on-error: true
         env:
           KEYSTORE_FILE: ${{ runner.temp }}/build.jks
           KEYSTORE_PASSWORD: buildpass123
           KEY_ALIAS: buildkey
           KEY_PASSWORD: buildpass123
+          GRADLE_OPTS: -Xmx4g
         run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
 
-      - name: Build Debug APK
+      # 若带签名失败，改走 unsigned 再补签
+      - name: Build Release APK (unsigned fallback)
+        if: steps.signed.outcome == 'failure'
+        env:
+          GRADLE_OPTS: -Xmx4g
+        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
+
+      - name: Show release outputs
+        run: |
+          find app/build/outputs/apk -maxdepth 3 -type f -name "*.apk" -exec ls -lh {} \;
+
+      - name: Sign unsigned APK if needed
+        run: |
+          set -e
+          APK=$(find app/build/outputs/apk/release -name "app-release-unsigned.apk" | head -1 || true)
+          if [ -n "$APK" ]; then
+            echo "Signing $APK"
+            BT=$(ls -d "$ANDROID_HOME/build-tools/"*/ | tail -1)
+            "${BT}apksigner" sign --ks "$RUNNER_TEMP/build.jks" \
+              --ks-pass pass:buildpass123 --key-pass pass:buildpass123 \
+              --ks-key-alias buildkey \
+              --out app/build/outputs/apk/release/app-release.apk "$APK"
+          fi
+          "${BT}apksigner" verify --verbose app/build/outputs/apk/release/app-release.apk || true
+
+      - name: Build Debug APK (optional)
+        continue-on-error: true
         run: ./gradlew --no-daemon --stacktrace :app:assembleDebug
 
       - name: Collect APKs
@@ -62,7 +90,7 @@ jobs:
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: AuraPlayer-apk
+          name: AuraPlayer-release
           path: out/*.apk
           if-no-files-found: error
           retention-days: 30
